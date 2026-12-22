@@ -67,20 +67,25 @@ def test_or_and_not_accept_single_dict():
     assert expr_not is not None
 
 
-def test_exclude_key_propagates_into_nested_conditions():
-    """The excluded scope key should not reappear inside $or/$not branches."""
-    expr = compile_filters(
-        {"user_id": "u", "$or": {"user_id": {"eq": "v"}, "name": {"eq": "a"}}},
-        exclude_key="user_id",
-    )
-    assert expr is not None
-
-
-def test_exclude_key_is_skipped():
-    expr = compile_filters({"user_id": "u", "name": {"eq": "a"}}, exclude_key="user_id")
-    assert expr is not None
-    # Excluding the only clause yields None
-    assert compile_filters({"user_id": "u"}, exclude_key="user_id") is None
+@pytest.mark.parametrize(
+    "filters, match",
+    [
+        ([], "dictionary"),
+        ({"name": {}}, "at least one operator"),
+        ({"name": {"in": "alice"}}, "requires a list or tuple"),
+        ({"created_at": {"nin": "2025-01-01"}}, "requires a list or tuple"),
+        ({"name": {"in": ["alice", 2]}}, "same type"),
+        ({"name": {"contains": 2}}, "string field and operand"),
+        ({"created_at": {"lt": 123}}, "ISO-8601 timestamp"),
+        ({"user_id": {"eq": 123}}, "string operand"),
+        ({"$not": [1]}, "nonempty filter dictionaries"),
+        ({"$or": [{"user_id": "u"}, {}]}, "nonempty filter dictionaries"),
+        ({"$invalid": []}, "Unsupported logical filter"),
+    ],
+)
+def test_malformed_operands_are_rejected(filters, match):
+    with pytest.raises(ValueError, match=match):
+        compile_filters(filters)
 
 
 def test_special_characters_are_values_not_ael():

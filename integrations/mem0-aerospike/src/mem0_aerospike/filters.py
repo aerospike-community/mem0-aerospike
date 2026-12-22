@@ -1,109 +1,134 @@
-try:
-    from aerospike_sdk import Exp, ExpType, MapReturnType, StringWriteFlags
-except ImportError as e:
-    raise ImportError(
-        "Aerospike vector store support requires the preview 'aerospike-sdk' package. "
-        "Install it with: pip install 'aerospike-sdk'."
-    ) from e
+from datetime import datetime, timedelta, timezone
+from math import isfinite
 
-# Fixed core-bin map: these payload keys get dedicated bins. Every other
-# payload key is bundled into the single `metadata` Map (CDT) bin, since
-# Aerospike bin names are capped at 15 characters server-side.
+from aerospike_sdk import Exp, ExpType, MapReturnType, StringWriteFlags
+
+# Fixed bins for Mem0's core fields. Everything else goes in one metadata map.
 CORE_STRING_FIELDS = ("data", "hash", "user_id", "agent_id", "run_id", "text_lemmatized", "attributed_to")
 TIMESTAMP_FIELDS = ("created_at", "updated_at")
 SCOPE_FIELDS = ("user_id", "agent_id", "run_id")
-SUPPORTED_OPERATORS = {"eq", "ne", "gt", "gte", "lt", "lte", "in", "nin", "contains", "icontains"}
-
 EMBEDDING_BIN = "embedding"
 METADATA_BIN = "metadata"
+PAYLOAD_BINS = (*CORE_STRING_FIELDS, *(f"{field}_ms" for field in TIMESTAMP_FIELDS), METADATA_BIN)
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_COMPARISONS = {"eq": Exp.eq, "ne": Exp.ne, "gt": Exp.gt, "gte": Exp.ge, "lt": Exp.lt, "lte": Exp.le}
+_OPERATORS = {*_COMPARISONS, "in", "nin", "contains", "icontains"}
+
+
+def _iso_to_epoch_ms(value: str) -> int:
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = dt - _EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000 + delta.microseconds // 1_000
+
+
+def _epoch_ms_to_iso(ms: int) -> str:
+    return (_EPOCH + timedelta(milliseconds=ms)).isoformat(timespec="milliseconds")
 
 
 def _exp_type_for(value):
     if isinstance(value, bool):
         return ExpType.BOOL
-    if isinstance(value, int):
+    if isinstance(value, int) and -(2**63) <= value < 2**63:
         return ExpType.INT
-    if isinstance(value, float):
+    if isinstance(value, float) and isfinite(value):
         return ExpType.FLOAT
     if isinstance(value, str):
         return ExpType.STRING
-    raise ValueError(f"Unsupported filter value type: {type(value).__name__}")
+    raise ValueError(f"Unsupported filter value type or range: {value!r}")
 
 
-def _field_expr(key: str, sample_value):
-    """Build the Exp for a field: a core bin, a timestamp bin, or a metadata map key."""
+def _field_expr(key, value_type):
     if key in CORE_STRING_FIELDS:
         return Exp.string_bin(key)
     if key in TIMESTAMP_FIELDS:
         return Exp.int_bin(f"{key}_ms")
-    value_type = _exp_type_for(sample_value)
     return Exp.map_get_by_key(MapReturnType.VALUE, value_type, Exp.string_val(key), Exp.map_bin(METADATA_BIN), [])
 
 
-def _compile_operator(key: str, op: str, value):
-    if op not in SUPPORTED_OPERATORS:
-        raise ValueError(
-            f"Unsupported filter operator '{op}' for field '{key}'. Supported operators: {sorted(SUPPORTED_OPERATORS)}"
-        )
-    if op == "eq":
-        return Exp.eq(_field_expr(key, value), Exp.val(value))
-    if op == "ne":
-        return Exp.ne(_field_expr(key, value), Exp.val(value))
-    if op == "gt":
-        return Exp.gt(_field_expr(key, value), Exp.val(value))
-    if op == "gte":
-        return Exp.ge(_field_expr(key, value), Exp.val(value))
-    if op == "lt":
-        return Exp.lt(_field_expr(key, value), Exp.val(value))
-    if op == "lte":
-        return Exp.le(_field_expr(key, value), Exp.val(value))
+def _field_exists(key):
+    if key in CORE_STRING_FIELDS:
+        return Exp.bin_exists(key)
+    if key in TIMESTAMP_FIELDS:
+        return Exp.bin_exists(f"{key}_ms")
+    count = Exp.map_get_by_key(MapReturnType.COUNT, ExpType.INT, Exp.string_val(key), Exp.map_bin(METADATA_BIN), [])
+    return Exp.and_([Exp.bin_exists(METADATA_BIN), Exp.gt(count, Exp.int_val(0))])
+
+
+def _filter_operand(key, value):
+    if key in TIMESTAMP_FIELDS:
+        try:
+            return _iso_to_epoch_ms(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"invalid ISO-8601 timestamp for filter field {key!r}: {value!r}") from exc
+    if key in CORE_STRING_FIELDS and not isinstance(value, str):
+        raise ValueError(f"filter field {key!r} requires a string operand")
+    return value
+
+
+def _compile_operator(key, op, value):
+    if op not in _OPERATORS:
+        raise ValueError(f"Unsupported filter operator {op!r} for field {key!r}; expected one of {sorted(_OPERATORS)}")
     if op in ("in", "nin"):
-        values = list(value)
-        if not values:
-            return Exp.val(op == "nin")
-        sample = values[0]
-        expr = Exp.in_list(_field_expr(key, sample), Exp.val(values))
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"filter operator {op!r} for field {key!r} requires a list or tuple")
+        if not value:
+            return Exp.bool_val(op == "nin")
+        operands = [_filter_operand(key, item) for item in value]
+        value_type = _exp_type_for(operands[0])
+        if any(_exp_type_for(item) != value_type for item in operands[1:]):
+            raise ValueError(f"filter operator {op!r} for field {key!r} requires operands of the same type")
+        expr = Exp.in_list(_field_expr(key, value_type), Exp.val(operands))
         return Exp.not_(expr) if op == "nin" else expr
-    if op == "contains":
-        return Exp.string_contains(Exp.string_val(str(value)), _field_expr(key, value))
-    # icontains
-    lowered_field = Exp.string_lower(int(StringWriteFlags.DEFAULT), _field_expr(key, value))
-    return Exp.string_contains(Exp.string_val(str(value).lower()), lowered_field)
+    if op in ("contains", "icontains"):
+        if key in TIMESTAMP_FIELDS or not isinstance(value, str):
+            raise ValueError(f"filter operator {op!r} requires a string field and operand, got field {key!r}")
+        field = _field_expr(key, ExpType.STRING)
+        if op == "icontains":
+            field = Exp.string_lower(int(StringWriteFlags.DEFAULT), field)
+            value = value.lower()
+        return Exp.string_contains(Exp.string_val(value), field)
+    value = _filter_operand(key, value)
+    return _COMPARISONS[op](_field_expr(key, _exp_type_for(value)), Exp.val(value))
 
 
-def _compile_field(key: str, condition):
-    """Build the Exp for one field: literal equality, or an operator dict."""
-    if not isinstance(condition, dict):
-        return Exp.eq(_field_expr(key, condition), Exp.val(condition))
-    exprs = [_compile_operator(key, op, value) for op, value in condition.items()]
-    return exprs[0] if len(exprs) == 1 else Exp.and_(exprs)
+def _and(clauses):
+    return clauses[0] if len(clauses) == 1 else Exp.and_(clauses)
 
 
-def compile_filters(filters, exclude_key=None):
-    """Compile a mem0 filter dict into an Exp tree. Never interpolates values into AEL strings.
-
-    Recurses into itself for $or/$not sub-conditions, so a sub-condition may
-    itself contain nested $or/$not/field clauses.
-    """
+def compile_filters(filters):
+    """Compile Mem0 clauses to bound SDK expressions; never interpolate values into AEL."""
+    if filters is None:
+        return None
+    if not isinstance(filters, dict):
+        raise ValueError("filters must be a dictionary")
     if not filters:
         return None
+
     clauses = []
     for key, value in filters.items():
-        if key == exclude_key:
-            continue
-        if key == "$or":
-            conditions = value if isinstance(value, list) else [value]
-            sub = [c for c in (compile_filters(cond, exclude_key=exclude_key) for cond in conditions) if c is not None]
-            if sub:
-                clauses.append(sub[0] if len(sub) == 1 else Exp.or_(sub))
-        elif key == "$not":
-            conditions = value if isinstance(value, list) else [value]
-            for cond in conditions:
-                compiled = compile_filters(cond, exclude_key=exclude_key)
-                if compiled is not None:
-                    clauses.append(Exp.not_(compiled))
+        if not isinstance(key, str) or not key:
+            raise ValueError("filter fields must be nonempty strings")
+        if key in ("$or", "$not"):
+            conditions = value if isinstance(value, (list, tuple)) else [value]
+            if not conditions or any(not isinstance(branch, dict) or not branch for branch in conditions):
+                raise ValueError(f"{key} requires one or more nonempty filter dictionaries")
+            branches = [compile_filters(branch) for branch in conditions]
+            combined = branches[0] if len(branches) == 1 else Exp.or_(branches)
+            clauses.append(Exp.not_(combined) if key == "$not" else combined)
+        elif key.startswith("$"):
+            raise ValueError(f"Unsupported logical filter {key!r}")
+        elif isinstance(value, dict):
+            if not value:
+                raise ValueError(f"filter field {key!r} requires at least one operator")
+            clauses.append(_and([_compile_operator(key, op, operand) for op, operand in value.items()]))
+        elif isinstance(value, (list, tuple)):
+            clauses.append(_compile_operator(key, "in", value))
+        elif isinstance(value, str) and value == "*":
+            # PGVector-style wildcard: existence, not equality with a literal '*'.
+            clauses.append(_field_exists(key))
         else:
-            clauses.append(_compile_field(key, value))
-    if not clauses:
-        return None
-    return clauses[0] if len(clauses) == 1 else Exp.and_(clauses)
+            clauses.append(_compile_operator(key, "eq", value))
+    return _and(clauses)

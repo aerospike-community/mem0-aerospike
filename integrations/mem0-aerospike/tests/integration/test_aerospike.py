@@ -1,94 +1,112 @@
 """Integration tests for the Aerospike vector store provider.
 
 Tests exercise the public ``VectorStoreBase`` seam implemented by ``AerospikeDB``.
-A running Aerospike Server 8.1.3+ instance is required (default localhost:3000).
+A running Aerospike Server 8.2.1+ instance with Vector and Top-K is required.
 """
 
+import asyncio
 import os
-import time
-import warnings
+from contextlib import ExitStack
 from datetime import datetime, timezone
+from time import monotonic, sleep
+from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
+from aerospike_sdk import DataSet, ResultCode, Vector, VectorElementType
+from aerospike_sdk.exceptions import AerospikeError
+from aerospike_sdk.sync import ClusterDefinition
+from mem0 import AsyncMemory
+from mem0.utils.factory import VectorStoreFactory
 
-aerospike_sdk = pytest.importorskip("aerospike_sdk")
+from mem0_aerospike import create_memory_config
 
 pytestmark = pytest.mark.integration
 
-from aerospike_sdk import Behavior, DataSet  # noqa: E402
-from aerospike_sdk.sync import ClusterDefinition  # noqa: E402
-
-import mem0_aerospike  # noqa: F401,E402  -- registers the provider
-from mem0_aerospike.vector_stores.aerospike import AerospikeDB  # noqa: E402
-
 NAMESPACE = os.environ.get("AEROSPIKE_NAMESPACE", "test")
-HOST = os.environ.get("AEROSPIKE_HOST", "localhost")
+HOST = os.environ.get("AEROSPIKE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AEROSPIKE_PORT", "3000"))
 EMBEDDING_DIMS = 4
 
 
-def _truncate_collection(db: AerospikeDB) -> None:
-    """Best-effort truncate of the test set via the SDK."""
+@pytest.fixture(scope="module")
+def admin():
     try:
-        with ClusterDefinition(HOST, PORT).connect() as cluster:
-            session = cluster.create_session(Behavior.DEFAULT)
-            session.truncate(DataSet.of(db.namespace, db.collection_name))
-    except Exception as exc:  # noqa: BLE001
-        warnings.warn(f"truncate failed for {db.namespace}/{db.collection_name}: {exc}")
+        cluster = ClusterDefinition(HOST, PORT).connect()
+    except Exception as exc:
+        pytest.fail(f"integration tests require Aerospike at {HOST}:{PORT}: {exc}")
+    with cluster:
+        assert cluster.supports_vector() and cluster.supports_query_top_k(), "server must support Vector and Top-K"
+        yield cluster.create_session()
+
+
+def _drop_test_set(admin, name):
+    dataset = DataSet.of(NAMESPACE, name)
+    admin.truncate(dataset)
+    for index in admin.info().secondary_indexes(NAMESPACE):
+        if index.get("set") == name:
+            admin.drop_index(dataset, index["name"]).wait_till_complete_blocking()
+
+
+@pytest.fixture(scope="module")
+def stores(admin):
+    """Reuse a small number of test-owned sets and release all clients and indexes."""
+    with ExitStack() as cleanup:
+        instances = {}
+
+        def get_store(kind, **kwargs):
+            if kind not in instances:
+                name = f"mem0_test_{kind}_{uuid4().hex[:10]}"
+                cleanup.callback(_drop_test_set, admin, name)
+                cfg = create_memory_config(
+                    vector_store={
+                        "namespace": NAMESPACE,
+                        "collection_name": name,
+                        "embedding_model_dims": EMBEDDING_DIMS,
+                        "host": HOST,
+                        "port": PORT,
+                        **kwargs,
+                    }
+                )
+                instances[kind] = cleanup.enter_context(VectorStoreFactory.create("aerospike", cfg.vector_store.config))
+            return instances[kind]
+
+        yield get_store
 
 
 @pytest.fixture
-def db():
-    """AerospikeDB instance backed by a truncated, shared test set.
-
-    The collection name is fixed (not per-test-random) so that `create_col()`
-    reuses the same three secondary indexes across the whole session instead
-    of creating fresh ones per test: index counts are capped server-side, and
-    a suite-sized burst of brand-new indexes exhausts that cap quickly.
-    `create_col()` is idempotent, so reuse is safe.
-    """
-    instance = AerospikeDB(
-        namespace=NAMESPACE,
-        collection_name="mem0_aerospike_test",
-        embedding_model_dims=EMBEDDING_DIMS,
-        host=HOST,
-        port=PORT,
-    )
-    _truncate_collection(instance)
-    yield instance
-    _truncate_collection(instance)
+def db(stores, request):
+    instance = stores("default")
+    request.addfinalizer(lambda: _truncate_and_wait(instance))
+    return instance
 
 
 @pytest.fixture
-def db_allowing_scans():
-    """Instance configured to allow scan-backed filtered queries."""
-    instance = AerospikeDB(
-        namespace=NAMESPACE,
-        collection_name="mem0_aerospike_test_scans",
-        embedding_model_dims=EMBEDDING_DIMS,
-        host=HOST,
-        port=PORT,
-        allow_scans_with_where=True,
-    )
-    _truncate_collection(instance)
-    yield instance
-    _truncate_collection(instance)
+def db_disallowing_scans(stores, request):
+    instance = stores("strict", allow_scans_with_where=False)
+    request.addfinalizer(lambda: _truncate_and_wait(instance))
+    return instance
 
 
 @pytest.fixture
-def db_ordered():
-    """Instance configured to order list() results by created_at_ms descending."""
-    instance = AerospikeDB(
-        namespace=NAMESPACE,
-        collection_name="mem0_aerospike_test_ordered",
-        embedding_model_dims=EMBEDDING_DIMS,
-        host=HOST,
-        port=PORT,
-        order_list_results=True,
-    )
-    _truncate_collection(instance)
-    yield instance
-    _truncate_collection(instance)
+def db_ordered(stores, request):
+    instance = stores("ordered", order_list_results=True)
+    request.addfinalizer(lambda: _truncate_and_wait(instance))
+    return instance
+
+
+def _truncate_and_wait(db):
+    db.delete_col()
+    # Truncation makes older rows unreadable first; set object counters can
+    # lag until background removal. Check visibility before reusing this set.
+    deadline = monotonic() + 5
+    while db.session.query(db.dataset).with_no_bins().limit(1).first() is not None:
+        if monotonic() >= deadline:
+            pytest.fail(f"truncation did not empty {db.collection_name}")
+        sleep(0.02)
+        # A write at the same server timestamp as the cutoff can survive.
+        # The fixture owns the set and has no concurrent writers, so retry.
+        db.delete_col()
 
 
 def _iso(ts: datetime) -> str:
@@ -124,6 +142,77 @@ def _payload(
     return payload
 
 
+def test_async_memory_construct_reset_and_reuse_inside_event_loop(admin, mocker):
+    # The main-module flag disables Mem0's telemetry store. The telemetry
+    # module's flag also prevents event/notice calls from reaching the network.
+    mocker.patch("mem0.memory.main.MEM0_TELEMETRY", False)
+    mocker.patch("mem0.memory.telemetry.MEM0_TELEMETRY", False)
+    embedder = mocker.patch("mem0.memory.main.EmbedderFactory.create").return_value
+    embedder.embed.return_value = _sample_vector()
+    mocker.patch("mem0.memory.main.LlmFactory.create")
+    name = f"mem0_test_async_{uuid4().hex[:10]}"
+    entity_name = f"{name}_entities"
+    config = create_memory_config(
+        vector_store={
+            "namespace": NAMESPACE,
+            "collection_name": name,
+            "embedding_model_dims": EMBEDDING_DIMS,
+            "host": HOST,
+            "port": PORT,
+            "allow_scans_with_where": False,
+        },
+        history_db_path=":memory:",
+    )
+
+    with ExitStack() as cleanup:
+        cleanup.callback(_drop_test_set, admin, name)
+        cleanup.callback(_drop_test_set, admin, entity_name)
+
+        async def exercise():
+            memory = AsyncMemory(config=config)
+            cleanup.callback(memory.close)
+            original = memory.vector_store
+            cleanup.callback(original.close)
+
+            filters = {"user_id": "alice"}
+            [added] = (await memory.add("Original memory", user_id="alice", infer=False))["results"]
+            await memory.add("Another user's memory", user_id="bob", infer=False)
+            [listed] = (await memory.get_all(filters=filters))["results"]
+            [found] = (await memory.search("Original memory", filters=filters))["results"]
+            assert listed["id"] == found["id"] == added["id"]
+            assert listed["memory"] == found["memory"] == "Original memory"
+
+            original_client = original.client
+            assert original_client is not None and original_client.is_connected
+            close_client = original_client.close
+
+            def close_before_replacement():
+                assert memory.vector_store is original
+                close_client()
+
+            with patch.object(original_client, "close", side_effect=close_before_replacement) as close:
+                await memory.reset()
+            replacement = memory.vector_store
+            cleanup.callback(replacement.close)
+            close.assert_called_once_with()
+            assert not original_client.is_connected
+            assert replacement is not original
+            assert replacement.client is None
+            assert (await memory.get_all(filters=filters))["results"] == []
+            assert (await memory.get_all(filters={"user_id": "bob"}))["results"] == []
+            [added] = (await memory.add("New memory", user_id="alice", infer=False))["results"]
+            [found] = (await memory.search("New memory", filters=filters))["results"]
+            assert found["id"] == added["id"] and found["memory"] == "New memory"
+
+            entities = memory.entity_store
+            cleanup.callback(entities.close)
+            assert entities.collection_name == entity_name
+            assert await asyncio.to_thread(entities.list, filters) == [[]]
+
+        # Construct and reset inside the active loop; run SDK cleanup outside it.
+        asyncio.run(exercise())
+
+
 # 2. Collection lifecycle
 
 
@@ -152,22 +241,6 @@ def test_create_col_makes_collection_visible(db):
     assert db.collection_name in collections
 
 
-def test_delete_col_waits_for_truncate_task(db, mocker):
-    """2.2 RED: delete_col waits for the truncate background task before returning.
-
-    Regression test: previously the return value of ``session.truncate()`` was
-    ignored, so ``reset()`` could recreate indexes while truncation was still in
-    progress.
-    """
-    mock_task = mocker.Mock()
-    mocker.patch.object(db.session, "truncate", return_value=mock_task)
-
-    db.delete_col()
-
-    db.session.truncate.assert_called_once_with(db.dataset)
-    mock_task.wait_till_complete_blocking.assert_called_once()
-
-
 def test_delete_col_removes_all_records(db):
     """2.3 RED: delete_col removes every record from the set."""
     db.insert(
@@ -175,9 +248,7 @@ def test_delete_col_removes_all_records(db):
         payloads=[_payload("delete_col_user")],
         ids=["record-to-delete"],
     )
-    # Truncate's cutoff has ~1s resolution server-side: a truncate issued in
-    # the same second as the write it should remove can race and miss it.
-    time.sleep(1.1)
+    sleep(1.1)  # Ensure the write is older than the server's truncate cutoff.
     db.delete_col()
     assert db.get("record-to-delete") is None
 
@@ -191,7 +262,7 @@ def test_reset_empties_the_set_and_leaves_it_usable(db):
         payloads=[_payload("reset_user")],
         ids=["record-before-reset"],
     )
-    time.sleep(1.1)
+    sleep(1.1)
     db.reset()
     assert db.get("record-before-reset") is None
 
@@ -204,8 +275,10 @@ def test_reset_empties_the_set_and_leaves_it_usable(db):
     assert db.collection_name in db.list_cols()
 
 
-def test_col_info_reports_total_record_count(db):
+def test_col_info_reports_total_record_count(stores, request):
     """2.5 RED: col_info returns the cluster-wide record count."""
+    db = stores("count")
+    request.addfinalizer(lambda: _truncate_and_wait(db))
     vectors = [_sample_vector(i) for i in range(3)]
     payloads = [_payload(f"info_user_{i}") for i in range(3)]
     ids = [f"info-{i}" for i in range(3)]
@@ -252,15 +325,17 @@ def test_insert_multiple_records(db):
 def test_insert_upserts_existing_id(db):
     """3.5 RED: inserting the same id twice replaces the record rather than raising."""
     vector = _sample_vector()
-    original_payload = _payload("upsert_user", data="original")
-    new_payload = _payload("upsert_user", data="replaced")
+    original_payload = _payload("upsert_user", data="original", agent_id="agent", custom="old")
+    new_payload = {"data": "replaced", "custom": "new"}
 
     db.insert(vectors=[vector], payloads=[original_payload], ids=["upsert-id"])
-    db.insert(vectors=[vector], payloads=[new_payload], ids=["upsert-id"])
+    db.insert(vectors=[vector, vector], payloads=[new_payload, {}], ids=["upsert-id", "also-in-batch"])
 
     result = db.get("upsert-id")
     assert result is not None
     assert result.payload == new_payload
+    assert db.list({"user_id": "upsert_user"}) == [[]]
+    assert db.list({"agent_id": "agent"}) == [[]]
 
 
 def test_delete_removes_record(db):
@@ -311,6 +386,19 @@ def test_insert_rejects_mismatched_payloads_length(db):
             payloads=[_payload("mismatch_user")],
             ids=["id-1", "id-2"],
         )
+
+
+def test_empty_payload_list_does_not_replace_an_existing_record(db):
+    db.insert([_sample_vector()], [{"data": "original"}], ["original"])
+    with pytest.raises(ValueError, match="payloads length"):
+        db.insert([_sample_vector()], [], ["original"])
+    assert db.get("original").payload == {"data": "original"}
+
+
+def test_invalid_second_row_does_not_send_first_row(db):
+    with pytest.raises(ValueError, match="payload must be a dictionary"):
+        db.insert([_sample_vector()] * 2, [{}, None], ["would-be-valid", "invalid"])
+    assert db.get("would-be-valid") is None
 
 
 # 4. Update semantics
@@ -455,15 +543,28 @@ def test_list_filters_by_run_id_only(db):
     assert memories[0].id == "run-match"
 
 
-def test_list_unscoped_filter_rejects_scan_by_default(db):
-    """6.6 RED: a metadata-only filter raises when allow_scans_with_where is False."""
-    with pytest.raises(Exception, match="scan|scoping|user_id|agent_id|run_id"):
-        db.list(filters={"category": "work"}, top_k=10)
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"category": "work"},
+        {"user_id": {"ne": "alice"}},
+        {"user_id": "*"},
+        {"user_id": ["alice"]},
+        {"user_id": "x" * 2048},
+        {"$or": [{"user_id": "alice"}, {"category": "work"}]},
+    ],
+)
+def test_explicit_scan_opt_out_rejects_all_nonindexable_filters(db_disallowing_scans, filters):
+    db = db_disallowing_scans
+    with pytest.raises(ValueError, match="indexable"):
+        db.list(filters=filters, top_k=10)
+    with pytest.raises(ValueError, match="indexable"):
+        db.search("query", vectors=_sample_vector(), filters=filters)
+    assert db.list({"user_id": {"eq": "alice"}}) == [[]]
+    assert db.list() == [[]]
 
 
-def test_list_unscoped_filter_allows_scan_when_configured(db_allowing_scans):
-    """6.7 RED: the same metadata-only filter succeeds when scans are explicitly allowed."""
-    db = db_allowing_scans
+def test_list_unscoped_filter_allows_scan_by_default(db):
     db.insert(
         vectors=[_sample_vector()],
         payloads=[_payload("scan_user", category="work")],
@@ -780,12 +881,6 @@ def test_search_scoped_by_agent_id_and_run_id(db):
     assert run_results[0].id == "search-run"
 
 
-def test_search_unscoped_filter_rejects_scan_by_default(db):
-    """7.5 RED: search without a scoping key raises unless scans are allowed."""
-    with pytest.raises(Exception, match="scan|scoping|user_id|agent_id|run_id"):
-        db.search("query", vectors=_sample_vector(), filters={"category": "x"}, top_k=10)
-
-
 def test_keyword_search_returns_none(db):
     """7.7 RED: keyword_search returns None."""
     assert db.keyword_search("anything", top_k=5, filters={"user_id": "u"}) is None
@@ -956,9 +1051,7 @@ def test_search_logical_combinators_nested(db):
     assert set(ids) == {"snested-2", "snested-3", "snested-4"}
 
 
-def test_search_metadata_only_scan_when_configured(db_allowing_scans):
-    """A metadata-only filter succeeds on the opt-in scan path."""
-    db = db_allowing_scans
+def test_search_metadata_only_scan_by_default(db):
     db.insert(
         vectors=[_sample_vector()],
         payloads=[_payload("scan_user", category="work")],
@@ -1028,7 +1121,7 @@ def test_search_empty_candidate_set(db):
 
 
 def test_search_score_ordering_with_near_ties(db):
-    """Near-identical vectors still produce a deterministic descending order."""
+    """Near-identical vectors can tie at server precision."""
     user_id = "search_ties_user"
     v1 = [1.0, 0.0, 0.0, 0.0]
     v2 = [1.0, 1e-9, 0.0, 0.0]
@@ -1042,8 +1135,8 @@ def test_search_score_ordering_with_near_ties(db):
     assert len(results) == 3
     scores = [r.score for r in results]
     assert scores == sorted(scores, reverse=True)
-    # Cosine similarity of v1-vs-v1 (1.0) edges out v2 (~1 - 1e-18) and v3 (~0.9999).
-    assert results[0].id == "tie-c"
+    assert {r.id for r in results[:2]} == {"tie-a", "tie-c"}
+    assert results[-1].id == "tie-b"
 
 
 # 7d. Result shape
@@ -1146,3 +1239,245 @@ def test_search_multi_scope_filter(db):
     )
     ids = _search_ids(db, {"user_id": user_id, "agent_id": agent_id})
     assert ids == ["ms-both"]
+
+
+@pytest.mark.parametrize("component", ["vector", "payload"])
+def test_update_of_missing_id_does_not_insert(db, component):
+    value = _sample_vector() if component == "vector" else {"data": "new"}
+    with pytest.raises(AerospikeError) as error:
+        db.update("missing", **{component: value})
+    assert error.value.result_code == ResultCode.KEY_NOT_FOUND_ERROR
+    assert db.get("missing") is None
+
+
+def test_partial_updates_keep_only_the_untouched_component(db):
+    original = {"data": "original", "user_id": "old-scope", "run_id": "old-run", "tag": "old"}
+    preferred = [0.0, 1.0, 0.0, 0.0]
+    db.insert([_sample_vector()], [original], ["original"])
+    db.update("original", vector=preferred)
+    assert db.get("original").payload == original
+    assert db.search("query", preferred, top_k=1)[0].score == pytest.approx(1.0)
+
+    db.update("original", payload={"data": "new"})
+    assert db.get("original").payload == {"data": "new"}
+    assert db.list({"user_id": "old-scope"}) == [[]]
+    assert db.list({"run_id": "old-run"}) == [[]]
+    assert db.search("query", preferred, top_k=1)[0].score == pytest.approx(1.0)
+
+    db.update("original", payload={})
+    assert db.get("original").payload == {}
+    assert db.search("query", preferred, top_k=1)[0].id == "original"
+
+
+def test_timestamps_round_trip_and_filter_at_millisecond_precision(db):
+    bounds = ["1969-12-31T23:59:59.999999Z", "1970-01-01T00:00:01.001+00:00", "1970-01-01T00:00:01.000"]
+    db.insert(
+        [_sample_vector()] * 3,
+        [{"created_at": stamp, "updated_at": stamp} for stamp in bounds],
+        ["pre-epoch", "exact-ms", "prev-ms"],
+    )
+    assert db.get("pre-epoch").payload["created_at"] == "1969-12-31T23:59:59.999+00:00"
+    assert db.get("exact-ms").payload["created_at"] == bounds[1]
+
+    filters = {"created_at": {"gt": bounds[2]}, "updated_at": {"in": ["1970-01-01T01:00:01.001+01:00"]}}
+    assert [row.id for row in db.list(filters)[0]] == ["exact-ms"]
+    assert _search_ids(db, filters) == ["exact-ms"]
+    assert _search_ids(db, {"created_at": {"lt": "1970-01-01T00:00:00Z"}}) == ["pre-epoch"]
+
+
+def test_indexed_scope_preserves_siblings_and_nested_clauses(db):
+    db.insert(
+        [_sample_vector()] * 3,
+        [{"user_id": "alice", "tag": "x"}, {"user_id": "alice", "tag": "y"}, {"user_id": "bob", "tag": "z"}],
+        ["a", "b", "c"],
+    )
+    filters = {
+        "user_id": {"eq": "alice", "contains": "ali"},
+        "$or": [{"user_id": "bob", "tag": "x"}, {"tag": "y"}],
+        "$not": [{"user_id": "alice", "tag": "x"}],
+    }
+    assert [row.id for row in db.list(filters)[0]] == ["b"]
+    assert _search_ids(db, filters) == ["b"]
+    filters["user_id"]["contains"] = "does-not-match"
+    assert db.list(filters) == [[]]
+    assert _search_ids(db, filters) == []
+
+
+def test_nested_scope_is_not_removed_from_not(db):
+    db.insert([_sample_vector()], [{"user_id": "alice", "tag": "x"}], ["a"])
+    filters = {"user_id": "alice", "$not": [{"user_id": "bob", "tag": "x"}]}
+    assert [row.id for row in db.list(filters)[0]] == ["a"]
+    assert _search_ids(db, filters) == ["a"]
+
+
+def test_wildcards_match_presence_and_explicit_eq_is_literal(db):
+    db.insert(
+        [_sample_vector()] * 4,
+        [{"user_id": "alice", "flag": False}, {"user_id": "*", "flag": None}, {"user_id": "bob"}, {}],
+        ["present", "star", "scope-only", "neither"],
+    )
+    for filters, expected in [
+        ({"user_id": "*"}, {"present", "star", "scope-only"}),
+        ({"user_id": {"eq": "*"}}, {"star"}),
+        ({"flag": "*"}, {"present", "star"}),
+        ({"$not": {"flag": "*"}}, {"scope-only", "neither"}),
+        ({"$or": [{"flag": False}, {"user_id": "bob"}]}, {"present", "scope-only"}),
+    ]:
+        assert {row.id for row in db.list(filters)[0]} == expected
+        assert set(_search_ids(db, filters)) == expected
+
+
+def test_long_scope_value_uses_nonindexed_comparison(db):
+    value = "\u00fc" * 1024
+    db.insert([_sample_vector()], [{"user_id": value}], ["long-scope"])
+    assert [row.id for row in db.list({"user_id": value})[0]] == ["long-scope"]
+    assert _search_ids(db, {"user_id": value}) == ["long-scope"]
+
+
+def test_ordered_list_includes_undated_rows_and_has_no_top_k_ceiling(db_ordered):
+    db = db_ordered
+    count = 1005
+    ids = [f"dated-{i}" for i in range(count)]
+    payloads = [{"created_at": f"1970-01-01T00:00:{i // 1000:02}.{i % 1000:03}Z"} for i in range(count)]
+    db.insert([_sample_vector()] * (count + 1), [*payloads, {}], [*ids, "undated"])
+    expected = [*reversed(ids), "undated"]
+    assert [row.id for row in db.list()[0]] == expected
+    assert [row.id for row in db.list(top_k=10000)[0]] == expected
+    assert [row.id for row in db.list(top_k=1001)[0]] == expected[:1001]
+    assert {
+        index["bin"]
+        for index in db.session.info().secondary_indexes(NAMESPACE)
+        if index.get("set") == db.collection_name
+    } == {"user_id", "agent_id", "run_id"}
+
+
+def test_unordered_list_preserves_exact_positive_limit(db):
+    ids = [str(i) for i in range(36)]
+    payloads = [{"user_id": "u", "tag": "match" if i >= 32 else "other"} for i in range(len(ids))]
+    db.insert([_sample_vector()] * len(ids), payloads, ids)
+    assert len(db.list(top_k=4)[0]) == 4
+    assert len(db.list(top_k=10000)[0]) == len(ids)
+    for filters in ({"tag": "match"}, {"user_id": "u", "tag": "match"}):
+        assert {row.id for row in db.list(filters, top_k=4)[0]} == set(ids[-4:])
+
+
+def test_search_exact_fallback_preserves_mem0_overfetch(db):
+    count = 1202
+    vectors = [[1.0, i / 100, 0.0, 0.0] for i in range(count)]
+    ids = [f"rank-{i}" for i in range(count)]
+    db.insert(vectors, [{"user_id": "u"}] * count, ids)
+    filters = {"user_id": "u"}
+    # Mem0 2.2.1 fetches 4*limit candidates: a user limit of 300 needs 1,200.
+    fallback = db.search("query", vectors[0], filters=filters, top_k=1200)
+    assert [row.id for row in fallback] == ids[:1200]
+    ranked = db.search("query", vectors[0], filters=filters, top_k=1000)
+    assert [row.id for row in ranked] == [row.id for row in fallback[:1000]]
+    assert [row.score for row in ranked] == pytest.approx([row.score for row in fallback[:1000]])
+
+
+def test_long_collection_names_and_preexisting_index_definitions(db, admin, request):
+    prefix = f"mem0_long_{uuid4().hex[:10]}_"
+    names = [prefix.ljust(62, "x") + suffix for suffix in ("a", "b")]
+    for name in names:
+        request.addfinalizer(lambda name=name: _drop_test_set(admin, name))
+    alternate = f"{prefix}custom"
+    dataset = DataSet.of(NAMESPACE, names[0])
+    admin.index(dataset).on_bin("user_id").named(alternate).string().create().wait_till_complete_blocking()
+    for name in names:
+        db.create_col(name)
+        db.create_col(name)
+    indexes = [idx for idx in admin.info().secondary_indexes(NAMESPACE) if idx["set"] in names]
+    assert len(indexes) == 6
+    assert len({idx["name"] for idx in indexes}) == 6
+    assert all(len(idx["name"].encode()) <= 63 for idx in indexes)
+    assert {idx["name"] for idx in indexes if idx["bin"] == "user_id" and idx["set"] == names[0]} == {alternate}
+
+
+def test_query_errors_are_not_silently_turned_into_empty_results(db):
+    index = next(
+        idx
+        for idx in db.session.info().secondary_indexes(NAMESPACE)
+        if idx["set"] == db.collection_name and idx["bin"] == "user_id"
+    )
+    db.session.drop_index(db.dataset, index["name"]).wait_till_complete_blocking()
+    try:
+        with pytest.raises(AerospikeError) as list_error:
+            db.list({"user_id": "missing-index"})
+        assert list_error.value.result_code == ResultCode.INDEX_NOT_FOUND
+        for top_k in (1000, 1001):
+            with pytest.raises(AerospikeError) as search_error:
+                db.search("query", _sample_vector(), top_k=top_k, filters={"user_id": "missing-index"})
+            assert search_error.value.result_code == ResultCode.INDEX_NOT_FOUND
+    finally:
+        db.create_col()
+
+
+def test_external_records_cannot_shadow_authoritative_fields(db):
+    write = db.session.replace(db.dataset.id("external")).put(
+        {
+            "user_id": "owner",
+            "metadata": {"user_id": "not-owner", "created_at": "fake", "tag": "kept"},
+            "embedding": Vector(_sample_vector()),
+        }
+    )
+    write.first().or_raise()
+    expected = {"user_id": "owner", "tag": "kept"}
+    assert db.get("external").payload == expected
+    assert db.list({"user_id": "owner"})[0][0].payload == expected
+    assert db.search("query", _sample_vector(), filters={"user_id": "owner"})[0].payload == expected
+
+
+def test_query_without_stored_key_raises_instead_of_returning_invalid_id(db, admin):
+    admin.put(db.dataset.id("external"), {"user_id": "owner", "embedding": Vector(_sample_vector())})
+    with pytest.raises(AerospikeError, match="stored user key"):
+        db.list(filters={"user_id": "owner"})
+    with pytest.raises(AerospikeError, match="stored user key"):
+        db.search("query", _sample_vector(), filters={"user_id": "owner"})
+
+
+def test_search_excludes_records_without_a_usable_embedding(db):
+    external = {
+        "no-vector": {},
+        "wrong-size": {"embedding": Vector([1.0, 2.0])},
+        "wrong-bin-type": {"embedding": _sample_vector()},
+        "half-vector": {"embedding": Vector(_sample_vector(), VectorElementType.FLOAT16)},
+        "integer-vector": {"embedding": Vector([1, 0, 0, 0], VectorElementType.INT32)},
+        "double-vector": {"embedding": Vector(_sample_vector(), VectorElementType.FLOAT64)},
+    }
+    for id_, embedding in external.items():
+        bins = {"user_id": "u", "data": id_, **embedding}
+        with db.session.replace(db.dataset.id(id_)).put(bins).execute() as stream:
+            [row] = stream
+            row.or_raise()
+    db.insert([_sample_vector(), _sample_vector(-1.0)], [{"user_id": "u"}] * 2, ["match", "negative"])
+    assert {row.id for row in db.list({"user_id": "u"})[0]} == {*external, "match", "negative"}
+    for filters in (None, {"user_id": "u"}):
+        for top_k in (1000, 1001):
+            results = db.search("query", _sample_vector(), top_k=top_k, filters=filters)
+            assert [(row.id, row.score) for row in results] == [("match", 1.0), ("negative", 0.0)]
+
+
+def test_repeated_id_in_batch_keeps_last_write(db):
+    # Separate SDK write segments for a repeated key run in input order.
+    db.insert(
+        [_sample_vector(-1.0), _sample_vector(), _sample_vector()],
+        [{"user_id": "old", "tag": "stale"}, {"user_id": "other"}, {"user_id": "new"}],
+        ["same", "other", "same"],
+    )
+    assert db.get("same").payload == {"user_id": "new"}
+    assert db.get("other").payload == {"user_id": "other"}
+    assert db.list({"user_id": "old"}) == [[]]
+    [result] = db.search("query", _sample_vector(), filters={"user_id": "new"})
+    assert (result.id, result.score) == ("same", 1.0)
+
+
+def test_server_batch_failure_reports_row_and_keeps_successful_write(stores, request):
+    db = stores("serverlimit", max_record_bytes=12_000_000)
+    request.addfinalizer(lambda: _truncate_and_wait(db))
+    # Aerospike's maximum record size is at most 8 MiB; pass the local
+    # guard but fail on the server, without changing the fixture configuration.
+    with pytest.raises(AerospikeError, match="1/2.*'too-big'") as error:
+        db.insert([_sample_vector()] * 2, [{}, {"data": "x" * (9 * 1024**2)}], ["fits", "too-big"])
+    assert error.value.result_code == ResultCode.RECORD_TOO_BIG
+    assert db.get("fits") is not None
+    assert db.get("too-big") is None

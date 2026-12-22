@@ -1,7 +1,7 @@
 """mem0-aerospike: Aerospike vector-store provider for unmodified mem0ai.
 
 Importing this package registers "aerospike" with mem0ai's vector-store
-registries, so `MemoryConfig(vector_store={"provider": "aerospike", ...})`
+registries, so `MemoryConfig(vector_store={"provider": "aerospike", "config": {...}})`
 works without modifying mem0ai.
 """
 
@@ -17,7 +17,7 @@ def create_memory_config(vector_store=None, **kwargs):
     `mem0.configs.base.MemoryConfig`, so callers do not need to care about
     import order. `vector_store` is the `AerospikeConfig` field dict
     (without a "provider" key); remaining kwargs are passed through to
-    `MemoryConfig` (e.g. `llm=`, `embedder=`, `graph_store=`).
+    `MemoryConfig` (e.g. `llm=` or `embedder=`).
     """
     from mem0.configs.base import MemoryConfig
 

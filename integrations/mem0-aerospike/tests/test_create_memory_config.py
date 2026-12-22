@@ -58,9 +58,7 @@ def test_config_survives_trip_into_constructed_store(mocker):
 
     from mem0.utils.factory import VectorStoreFactory
 
-    # The package registers itself under mem0's hardcoded module name; the
-    # factory load_class() resolves that module, which is a distinct module
-    # object from mem0_aerospike.vector_stores.aerospike.
+    # The factory resolves the provider through its registered Mem0 module alias.
     store_module = sys.modules["mem0.vector_stores.aerospike"]
     ctor = mocker.patch.object(store_module.AerospikeDB, "__init__", return_value=None)
 

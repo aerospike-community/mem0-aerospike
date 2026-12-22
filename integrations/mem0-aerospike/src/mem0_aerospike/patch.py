@@ -1,20 +1,14 @@
 """Runtime registration of the Aerospike vector-store provider with mem0ai.
 
-mem0ai has no public vector-store plugin API: `VectorStoreConfig` hardcodes
-`mem0.configs.vector_stores.<provider>` and `VectorStoreFactory` hardcodes
-`mem0.vector_stores.<provider>`. This module installs the package's own
-source files into `sys.modules` under those exact names and registers
-"aerospike" in both provider registries. No mem0ai source files are modified.
+Mem0 has no public vector-store plugin API. Its config validator constructs
+the config module's import path, and its factory uses a class-path registry.
+Alias the existing package modules without executing them a second time.
 """
 
 import re
 import sys
-from importlib.machinery import SourceFileLoader
+from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
-from importlib.util import module_from_spec, spec_from_loader
-from pathlib import Path
-
-_PACKAGE_ROOT = Path(__file__).resolve().parent
 
 PROVIDER = "aerospike"
 CONFIG_MODULE_NAME = "mem0.configs.vector_stores.aerospike"
@@ -23,40 +17,11 @@ CONFIG_CLASS_NAME = "AerospikeConfig"
 STORE_CLASS_PATH = "mem0.vector_stores.aerospike.AerospikeDB"
 
 
-def _install_module(module_name: str, path: Path):
-    """Execute `path` as `module_name` and bind it in sys.modules and on its parent."""
-    existing = sys.modules.get(module_name)
-    if existing is not None:
-        return existing
-
-    loader = SourceFileLoader(module_name, str(path))
-    spec = spec_from_loader(module_name, loader)
-    module = module_from_spec(spec)
-    sys.modules[module_name] = module
-    try:
-        loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(module_name, None)
-        raise
-
-    parent_name, _, attr = module_name.rpartition(".")
-    if parent_name:
-        parent = sys.modules.get(parent_name)
-        if parent is None:
-            parent = __import__(parent_name, fromlist=["__name__"])
-        setattr(parent, attr, module)
-    return module
-
-
-def _ensure_registration(registry: dict, provider: str, expected: str, registry_name: str):
-    """Idempotently set registry[provider] = expected; raise on foreign registrations."""
-    current = registry.get(provider)
-    if current is None:
-        registry[provider] = expected
-    elif current != expected:
+def _check_registration(registry: dict, expected: str, registry_name: str):
+    if PROVIDER in registry and registry[PROVIDER] != expected:
         raise ImportError(
-            f"mem0-aerospike cannot register provider {provider!r}: {registry_name} already maps it "
-            f"to {current!r} (expected {expected!r}). Another package may have claimed this provider name."
+            f"mem0-aerospike cannot register provider {PROVIDER!r}: {registry_name} already maps it "
+            f"to {registry[PROVIDER]!r} (expected {expected!r}). Another package may have claimed this provider name."
         )
 
 
@@ -119,29 +84,27 @@ def check_mem0ai_version() -> str:
 
 
 def register_aerospike():
-    """Install the fake mem0 modules and register 'aerospike' in mem0ai's registries."""
+    """Alias and register the provider only after all host slots pass preflight."""
     check_mem0ai_version()
 
     from mem0.utils.factory import VectorStoreFactory
 
-    _install_module(
-        CONFIG_MODULE_NAME,
-        _PACKAGE_ROOT / "configs" / "vector_stores" / "aerospike.py",
-    )
-    _install_module(
-        STORE_MODULE_NAME,
-        _PACKAGE_ROOT / "vector_stores" / "aerospike.py",
-    )
+    config_registry = _config_registry()
+    factory_registry = VectorStoreFactory.provider_to_class
+    _check_registration(config_registry, CONFIG_CLASS_NAME, "VectorStoreConfig._provider_configs")
+    _check_registration(factory_registry, STORE_CLASS_PATH, "VectorStoreFactory.provider_to_class")
 
-    _ensure_registration(
-        _config_registry(),
-        PROVIDER,
-        CONFIG_CLASS_NAME,
-        "VectorStoreConfig._provider_configs",
-    )
-    _ensure_registration(
-        VectorStoreFactory.provider_to_class,
-        PROVIDER,
-        STORE_CLASS_PATH,
-        "VectorStoreFactory.provider_to_class",
-    )
+    aliases = []
+    for alias in (CONFIG_MODULE_NAME, STORE_MODULE_NAME):
+        module = import_module(alias.replace("mem0.", "mem0_aerospike.", 1))
+        parent_name, _, name = alias.rpartition(".")
+        parent = import_module(parent_name)
+        if sys.modules.get(alias, module) is not module or vars(parent).get(name, module) is not module:
+            raise ImportError(f"mem0-aerospike cannot register: {alias!r} already refers to another module")
+        aliases.append((alias, module, parent, name))
+
+    for alias, module, parent, name in aliases:
+        sys.modules[alias] = module
+        setattr(parent, name, module)
+    config_registry[PROVIDER] = CONFIG_CLASS_NAME
+    factory_registry[PROVIDER] = STORE_CLASS_PATH
